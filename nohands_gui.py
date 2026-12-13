@@ -9,6 +9,7 @@ Usage:
 """
 
 import argparse
+import difflib
 import json
 import os
 import queue
@@ -43,6 +44,7 @@ class NoHandsEngine:
         self.do_type = do_type
         self.on_transcript = on_transcript  # callback(text, segments)
         self._running = False
+        self._paused = False
         self._audio_queue = queue.Queue()
         self._transcript_queue = queue.Queue()
         self._audio_thread = None
@@ -50,6 +52,27 @@ class NoHandsEngine:
         self._model = None
         self._wmodel = None
         self._last_typed_word = ""
+        self._recent_words = []  # rolling window for control detection
+
+    def _norm_words(self, s):
+        """Lowercase words, punctuation stripped."""
+        return "".join(c if c.isalnum() else " " for c in s.lower()).split()
+
+    def _find_control(self, words):
+        """Match control phrase inside word list; returns action or None."""
+        joined = " ".join(words)
+        if "no hands pause" in joined:
+            return "pause"
+        if "no hands resume" in joined:
+            return "resume"
+        if "no hands stop" in joined:
+            return "stop"
+        for i in range(len(words) - 2):
+            if words[i] == "no" and words[i + 1] == "hands":
+                matches = difflib.get_close_matches(words[i + 2], {"pause", "resume", "stop"}, n=1, cutoff=0.7)
+                if matches:
+                    return matches[0]
+        return None
 
     # ---- command / rendering logic (from dictate.py) ----
 
@@ -99,7 +122,7 @@ class NoHandsEngine:
 
             if action == "enter":
                 flush()
-                segments.append(("type", "\n"))
+                segments.append(("key", "28:1 28:0"))
             elif action == "delword":
                 if buf:
                     stripped = buf.rstrip()
@@ -208,7 +231,7 @@ class NoHandsEngine:
             self._running = False
 
     def _transcribe_loop(self, audio_queue, recognizer_ref):
-        """Process audio chunks and transcribe."""
+        """Process audio chunks and transcribe. Skips transcription when paused."""
         recognizer = recognizer_ref[0]
         pcm_parts = []
 
@@ -216,6 +239,10 @@ class NoHandsEngine:
             try:
                 chunk = audio_queue.get(timeout=1)
             except queue.Empty:
+                continue
+
+            # When paused, just drain audio into the queue but don't transcribe
+            if self._paused:
                 continue
 
             pcm_parts.append(chunk)
@@ -239,6 +266,24 @@ class NoHandsEngine:
                 segments = self.render(text)
                 printable = "".join(p for _, p in segments if _ == "type")
 
+                # ---- Control phrase detection ----
+                words = self._norm_words(text)
+                self._recent_words.extend(words)
+                if len(self._recent_words) > 8:
+                    self._recent_words = self._recent_words[-8:]
+                control = self._find_control(self._recent_words)
+                if control:
+                    self._recent_words.clear()
+                    if control == "pause":
+                        self.pause()
+                        return
+                    elif control == "resume":
+                        self.resume()
+                        return
+                    elif control == "stop":
+                        self.stop()
+                        return
+
                 # Notify GUI
                 if self.on_transcript:
                     self.on_transcript(text, segments, printable)
@@ -249,6 +294,7 @@ class NoHandsEngine:
     def stop(self):
         """Stop the engine."""
         self._running = False
+        self._paused = False
         if self._audio_thread:
             self._audio_thread.join(timeout=3)
         if self._transcribe_thread:
@@ -256,6 +302,18 @@ class NoHandsEngine:
 
     def is_running(self):
         return self._running
+
+    def pause(self):
+        """Pause transcription while keeping audio capture running."""
+        if self._running and not self._paused:
+            self._paused = True
+            print("-- PAUSED - say 'no hands resume'")
+
+    def resume(self):
+        """Resume transcription."""
+        if self._running and self._paused:
+            self._paused = False
+            print("listening")
 
 
 # ---------------------------------------------------------------------------
@@ -317,19 +375,73 @@ class NoHandsGUI:
         subtitle.pack(side="left", padx=0, pady=14)
 
     def _build_toggle(self):
-        """Big Listen / Stop button."""
-        self.toggle_btn = ctk.CTkButton(
-            self.root,
+        """Start, Pause, and Stop buttons."""
+        btn_frame = ctk.CTkFrame(self.root)
+        btn_frame.pack(padx=24, pady=(16, 8), fill="x")
+
+        # Start button
+        self.start_btn = ctk.CTkButton(
+            btn_frame,
             text="▶ LISTEN",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            height=56,
-            corner_radius=16,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            height=44,
+            corner_radius=12,
             fg_color="#22c55e",
             hover_color="#16a34a",
             text_color="white",
-            command=self._toggle_listening
+            command=self._start,
+            width=120
         )
-        self.toggle_btn.pack(padx=24, pady=(16, 8))
+        self.start_btn.pack(side="left", padx=(0, 6), expand=True, fill="x")
+
+        # Pause button
+        self.pause_btn = ctk.CTkButton(
+            btn_frame,
+            text="⏸ PAUSE",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            height=44,
+            corner_radius=12,
+            fg_color="#f59e0b",
+            hover_color="#d97706",
+            text_color="white",
+            command=self._pause,
+            width=120,
+            state="disabled"
+        )
+        self.pause_btn.pack(side="left", padx=6, expand=True, fill="x")
+
+        # Stop button
+        self.stop_btn = ctk.CTkButton(
+            btn_frame,
+            text="■ STOP",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            height=44,
+            corner_radius=12,
+            fg_color="#ef4444",
+            hover_color="#dc2626",
+            text_color="white",
+            command=self._stop,
+            width=120,
+            state="disabled"
+        )
+        self.stop_btn.pack(side="right", padx=(6, 0), expand=True, fill="x")
+
+    def _update_button_states(self):
+        """Update button visibility and states based on current mode."""
+        if not self.listening:
+            self.start_btn.configure(state="normal")
+            self.pause_btn.configure(state="disabled")
+            self.stop_btn.configure(state="disabled")
+        elif self.engine and self.engine._paused:
+            self.start_btn.configure(state="disabled")
+            self.pause_btn.configure(state="disabled")
+            self.stop_btn.configure(state="normal")
+            self.pause_btn.configure(text="▶ RESUME", fg_color="#22c55e", hover_color="#16a34a")
+        else:
+            self.start_btn.configure(state="disabled")
+            self.pause_btn.configure(state="normal")
+            self.stop_btn.configure(state="normal")
+            self.pause_btn.configure(text="⏸ PAUSE", fg_color="#f59e0b", hover_color="#d97706")
 
     def _build_status(self):
         """Status indicator."""
@@ -483,11 +595,24 @@ class NoHandsGUI:
             widget.destroy()
 
     def _toggle_listening(self, event=None):
-        """Start or stop listening."""
+        """Start or stop listening (legacy, kept for compatibility)."""
         if self.listening:
             self._stop()
         else:
             self._start()
+
+    def _pause(self):
+        """Pause or resume listening."""
+        if self.engine and self.engine._paused:
+            self.engine.resume()
+        else:
+            self.engine.pause()
+        self._update_button_states()
+        # Update status text
+        if self.engine and self.engine._paused:
+            self.status_text.configure(text="Paused")
+        else:
+            self.status_text.configure(text="Listening...")
 
     def _start(self):
         """Start the engine and update UI."""
@@ -507,10 +632,9 @@ class NoHandsGUI:
         self.listening = True
 
         # Update UI
-        self.toggle_btn.configure(text="■ STOP", fg_color="#ef4444",
-                                   hover_color="#dc2626")
         self.status_dot.configure(text_color="#ef4444")
         self.status_text.configure(text="Listening...")
+        self._update_button_states()
 
     def _stop(self):
         """Stop the engine and update UI."""
@@ -520,10 +644,9 @@ class NoHandsGUI:
         self.listening = False
 
         # Update UI
-        self.toggle_btn.configure(text="▶ LISTEN", fg_color="#22c55e",
-                                   hover_color="#16a34a")
         self.status_dot.configure(text_color="#94a3b8")
         self.status_text.configure(text="Ready")
+        self._update_button_states()
 
     def _save_and_restart(self):
         """Save settings and restart the engine."""
