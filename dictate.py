@@ -131,6 +131,12 @@ def detect_wake_phrase(text, wake_phrases):
     """Check if the recognized text matches any wake phrase.
     
     Returns the action (pause/resume/stop/mute/unmute) or None.
+    
+    Matching rules:
+    - The recognized text (after stripping punctuation) must exactly match
+      a wake phrase, OR start with one and be followed by a word boundary.
+    - This prevents "I had no hands pause in the game" from triggering
+      the pause command when "no hands pause" is a wake phrase.
     """
     text_lower = text.lower().strip()
     # Remove trailing punctuation
@@ -138,7 +144,15 @@ def detect_wake_phrase(text, wake_phrases):
     
     for action, phrases in wake_phrases.items():
         for phrase in phrases:
-            if text_lower == phrase or text_lower.startswith(phrase):
+            if text_lower == phrase:
+                return action
+            # Partial match: phrase is a prefix, followed by word boundary
+            if text_lower.startswith(phrase + " "):
+                return action
+            # Also handle phrase at end of longer text (e.g., "hey gaia, pause")
+            # Strip leading/trailing filler words
+            cleaned = re.sub(r'^(hey|yo|um|uh|like|so)\s+', '', text_lower)
+            if cleaned == phrase or cleaned.startswith(phrase + " "):
                 return action
     return None
 
@@ -478,6 +492,7 @@ def execute(segments, do_type=True):
                 else:
                     # Regular Enter
                     subprocess.run(["ydotool", "key", "28:1 28:0"], check=True, env=env)
+                time.sleep(0.05)  # delay between key events to prevent Wayland drops
                 continue
             
             # Append a trailing space after punctuation
@@ -488,6 +503,7 @@ def execute(segments, do_type=True):
             LAST_TYPED_WORD = tokens[-1] if tokens else ""
         else:
             subprocess.run(["ydotool", "key", str(payload)], check=True, env=env)
+            time.sleep(0.05)  # delay between key events to prevent Wayland drops
 
 
 # ---------------------------------------------------------------------------
