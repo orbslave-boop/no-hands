@@ -8,3 +8,4 @@ dist/
 build/
 .ydotool_socket
 nohands-events.log
+nohands_web.log

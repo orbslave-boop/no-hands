@@ -9,6 +9,7 @@ Usage:
 
 import argparse
 import asyncio
+import difflib
 import json
 import os
 import queue
@@ -19,6 +20,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 
 import uvicorn
+import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -38,19 +40,43 @@ class NoHandsEngine:
     """Voice-to-keystroke engine running in background threads."""
 
     def __init__(self, model_path, whisper_size="base.en", engine="whisper",
-                 do_type=True, on_message=None):
+                 do_type=True, on_message=None, mic_gain=1.0, on_state_change=None):
+        self.mic_gain = mic_gain
         self.model_path = Path(model_path)
         self.whisper_size = whisper_size
         self.engine = engine
         self.do_type = do_type
         self.on_message = on_message  # callback(text, segments, printable)
+        self.on_state_change = on_state_change  # callback(action)
         self._running = False
+        self._paused = False
         self._audio_queue = queue.Queue()
         self._model = None
         self._wmodel = None
         self._audio_thread = None
         self._transcribe_thread = None
         self._last_typed_word = ""
+        self._recent_words = []  # rolling window for control detection
+
+    def _norm_words(self, s):
+        """Lowercase words, punctuation stripped."""
+        return "".join(c if c.isalnum() else " " for c in s.lower()).split()
+
+    def _find_control(self, words):
+        """Match control phrase inside word list; returns action or None."""
+        joined = " ".join(words)
+        if "no hands pause" in joined or "no hands pass" in joined or "pause hands" in joined:
+            return "pause"
+        if "no hands resume" in joined or "resume hands" in joined:
+            return "resume"
+        if "no hands stop" in joined or "stop hands" in joined:
+            return "stop"
+        for i in range(len(words) - 2):
+            if words[i] == "no" and words[i + 1] == "hands":
+                matches = difflib.get_close_matches(words[i + 2], {"pause", "resume", "stop"}, n=1, cutoff=0.7)
+                if matches:
+                    return matches[0]
+        return None
 
     def render(self, text):
         """Recognized words -> list of segments."""
@@ -102,7 +128,7 @@ class NoHandsEngine:
 
             if action == "enter":
                 flush()
-                segments.append(("type", "\n"))
+                segments.append(("key", "28:1 28:0"))
             elif action == "delword":
                 if buf:
                     stripped = buf.rstrip()
@@ -148,7 +174,7 @@ class NoHandsEngine:
         self._running = True
         self._last_typed_word = ""
 
-        from vosk import Model
+        from vosk import Model, KaldiRecognizer
         print(f"loading model from {self.model_path} ...")
         self._model = Model(str(self.model_path))
         recognizer = KaldiRecognizer(self._model, SAMPLE_RATE)
@@ -166,6 +192,10 @@ class NoHandsEngine:
         def audio_callback(indata, frames, time_info, status):
             if status:
                 print(f"[audio status: {status}]")
+            if self.mic_gain != 1.0:
+                data = (np.frombuffer(indata, dtype=np.int16).astype(np.float32) * self.mic_gain)
+                data = np.clip(data, -32768, 32767).astype(np.int16)
+                indata = data.tobytes()
             audio_queue.put(bytes(indata))
 
         self._audio_thread = threading.Thread(
@@ -185,6 +215,7 @@ class NoHandsEngine:
         print("listening - speak; use UI to stop")
 
     def _audio_loop(self, audio_queue, recognizer_ref, callback):
+        import numpy as np
         import sounddevice as sd
         try:
             with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCK,
@@ -212,16 +243,63 @@ class NoHandsEngine:
             pcm_parts.append(chunk)
             if recognizer.AcceptWaveform(chunk):
                 text = json.loads(recognizer.Result()).get("text", "").strip()
+
+                if not text:
+                    continue
+
                 raw_pcm = b"".join(pcm_parts)
                 pcm_parts.clear()
 
-                if not text:
+                # Filter short/noisy results (likely ambient noise)
+                word_count = len(text.split())
+                if word_count <= 1:
+                    continue
+
+                # Blacklist common filler/phantom words (strip punctuation for matching)
+                filler = {"huh", "uh", "um", "ha", "er", "hmm", "ah", "oh", "eh", "ugh", "erm", "excuse me"}
+                clean_text = "".join(c if c.isalnum() or c == " " else " " for c in text.lower())
+                if clean_text.strip() in filler:
+                    print(f"[filler filtered] '{text}' -> clean='{clean_text.strip()}'")
+                    continue
+
+                # ---- Control phrase detection (always run, even when paused) ----
+                words = self._norm_words(text)
+                self._recent_words.extend(words)
+                if len(self._recent_words) > 8:
+                    self._recent_words = self._recent_words[-8:]
+                print(f"[debug] text='{text}' words={words} recent={self._recent_words}")
+                control = self._find_control(self._recent_words)
+                if control:
+                    print(f"[voice command] detected: '{control}' from recent_words={self._recent_words}")
+                    self._recent_words.clear()
+                    if self.on_state_change:
+                        self.on_state_change(control)
+                    if control == "pause":
+                        self.pause()
+                        return
+                    elif control == "resume":
+                        self.resume()
+                        return
+                    elif control == "stop":
+                        self.stop()
+                        return
+
+                # When paused, skip Whisper/typing but keep listening for commands
+                if self._paused:
                     continue
 
                 if self._wmodel is not None and raw_pcm:
                     try:
                         accurate = self._transcribe_with_whisper(raw_pcm)
                         if accurate:
+                            # Re-check for filler words after Whisper replacement
+                            clean_accurate = "".join(
+                                c if c.isalnum() or c == " " else " " for c in accurate.lower()
+                            ).strip()
+                            if clean_accurate in filler:
+                                print(f"[filler filtered by whisper] '{accurate}'")
+                                continue
+                            print(f"[whisper] vosk='{text}' -> accurate='{accurate}'")
                             text = accurate
                     except Exception as exc:
                         print(f"[whisper failed: {exc}; using vosk]")
@@ -236,6 +314,7 @@ class NoHandsEngine:
 
     def stop(self):
         self._running = False
+        self._paused = False
         if self._audio_thread:
             self._audio_thread.join(timeout=3)
         if self._transcribe_thread:
@@ -243,6 +322,18 @@ class NoHandsEngine:
 
     def is_running(self):
         return self._running
+
+    def pause(self):
+        """Pause transcription while keeping audio capture running."""
+        if self._running and not self._paused:
+            self._paused = True
+            print("-- PAUSED - say 'no hands resume'")
+
+    def resume(self):
+        """Resume transcription."""
+        if self._running and self._paused:
+            self._paused = False
+            print("listening")
 
 
 # ---------------------------------------------------------------------------
@@ -284,6 +375,8 @@ class WebSocketManager:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global loop
+    loop = asyncio.get_running_loop()
     # Startup
     yield
     # Shutdown
@@ -293,6 +386,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="No-Hands", lifespan=lifespan)
 ws_manager = WebSocketManager()
+loop = None  # Event loop captured at startup for thread-safe async calls
 
 # State
 state = {
@@ -300,9 +394,26 @@ state = {
     "status": "ready",  # ready, listening, transcribing
 }
 
+# Default config (set by main() when run directly; here as fallback for uvicorn)
+_DEFAULT_MODEL = str(Path(__file__).parent / "vosk-model-small-en-us-0.15")
+app.state.model_path = getattr(app.state, 'model_path', _DEFAULT_MODEL)
+app.state.whisper_size = getattr(app.state, 'whisper_size', 'base.en')
+app.state.engine_config = getattr(app.state, 'engine_config', 'whisper')
+app.state.mic_gain = getattr(app.state, 'mic_gain', 1.0)
+
 
 class Command(BaseModel):
-    action: str  # "start", "stop", "toggle"
+    action: str  # "start", "stop", "toggle", "pause", "resume"
+
+
+class SettingsCommand(BaseModel):
+    mic_gain: float = 1.0
+
+
+@app.post("/settings")
+async def handle_settings(cmd: SettingsCommand):
+    app.state.mic_gain = cmd.mic_gain
+    return {"status": "settings_saved"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -312,7 +423,7 @@ async def index():
 
 @app.post("/command")
 async def handle_command(cmd: Command):
-    if cmd.action == "toggle" or cmd.action == "start":
+    if cmd.action in ("toggle", "start"):
         if not state["listening"]:
             if hasattr(app.state, 'engine_obj') and app.state.engine_obj:
                 app.state.engine_obj.stop()
@@ -321,7 +432,9 @@ async def handle_command(cmd: Command):
                 whisper_size=app.state.whisper_size,
                 engine=app.state.engine_config,
                 do_type=True,
-                on_message=on_transcript
+                on_message=on_transcript,
+                on_state_change=on_engine_state_change,
+                mic_gain=getattr(app.state, 'mic_gain', 1.0)
             )
             app.state.engine_obj.start()
             state["listening"] = True
@@ -335,6 +448,20 @@ async def handle_command(cmd: Command):
             state["status"] = "ready"
             await ws_manager.send_json({"type": "status", "status": "ready"})
             return {"status": "stopped"}
+    elif cmd.action == "pause":
+        if state["listening"] and hasattr(app.state, 'engine_obj') and app.state.engine_obj:
+            app.state.engine_obj.pause()
+            state["paused"] = True
+            state["status"] = "paused"
+            await ws_manager.send_json({"type": "status", "status": "paused"})
+            return {"status": "paused"}
+    elif cmd.action == "resume":
+        if state["listening"] and hasattr(app.state, 'engine_obj') and app.state.engine_obj:
+            app.state.engine_obj.resume()
+            state["paused"] = False
+            state["status"] = "listening"
+            await ws_manager.send_json({"type": "status", "status": "listening"})
+            return {"status": "resumed"}
     return {"status": "idle"}
 
 
@@ -346,26 +473,66 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.send_json({
             "type": "state",
             "listening": state["listening"],
+            "paused": state.get("paused", False),
             "status": state["status"]
         })
         while True:
             # Keep connection alive
             data = await websocket.receive_text()
             msg = json.loads(data) if data else {}
-            if msg.get("action") in ("start", "stop", "toggle"):
+            if msg.get("action") in ("start", "stop", "toggle", "pause", "resume"):
                 await handle_command(Command(action=msg["action"]))
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
 
 
+def _send_ws(data):
+    """Send JSON over WebSocket from a background thread."""
+    if loop is None:
+        print("[ERROR] loop is None, cannot send")
+        return
+    future = asyncio.run_coroutine_threadsafe(ws_manager.send_json(data), loop)
+    def _on_done(f):
+        try:
+            f.result()
+        except Exception as e:
+            print(f"[WS send error: {e}]")
+    future.add_done_callback(_on_done)
+
+
 def on_transcript(heard, segments, printable):
     """Callback from engine -> push to all connected clients."""
-    asyncio.create_task(ws_manager.send_json({
+    _send_ws({
         "type": "transcript",
         "heard": heard,
         "typed": printable,
         "segments": [(k, p) for k, p in segments]
-    }))
+    })
+
+
+def on_engine_state_change(action):
+    """Callback when voice command triggers engine state change."""
+    print(f"[state_change] sending '{action}' via WebSocket, conns={len(ws_manager.connections)}")
+
+    # Update backend state
+    if action == "pause":
+        state["paused"] = True
+        state["status"] = "paused"
+    elif action == "resume":
+        state["paused"] = False
+        state["status"] = "listening"
+    elif action == "stop":
+        state["paused"] = False
+        state["status"] = "ready"
+        state["listening"] = False
+
+    # Send full state update so frontend UI refreshes properly
+    _send_ws({
+        "type": "state",
+        "listening": state["listening"],
+        "paused": state.get("paused", False),
+        "status": state["status"]
+    })
 
 
 @app.get("/status")
@@ -437,36 +604,46 @@ HTML_RESPONSE = """<!DOCTYPE html>
     margin-top: 4px;
   }
 
-  /* Toggle Button */
-  .toggle-btn {
-    width: 100%;
-    height: 64px;
+  /* Button Row */
+  .btn-row {
+    display: flex;
+    gap: 8px;
+    padding: 0 24px;
+  }
+  .ctrl-btn {
+    flex: 1;
+    height: 52px;
     border: none;
-    border-radius: 16px;
+    border-radius: 12px;
     font-size: 20px;
     font-weight: 700;
     cursor: pointer;
     transition: all 0.2s ease;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    letter-spacing: 0.5px;
-  }
-  .toggle-btn.listening {
-    background: var(--red);
     color: white;
   }
-  .toggle-btn.listening:hover {
-    background: var(--red-hover);
+  .ctrl-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+  .start-btn {
+    background: var(--green);
+  }
+  .start-btn:hover:not(:disabled) {
+    background: var(--green-hover);
     transform: scale(1.02);
   }
-  .toggle-btn.stopped {
-    background: var(--green);
-    color: white;
+  .pause-btn {
+    background: var(--yellow);
   }
-  .toggle-btn.stopped:hover {
-    background: var(--green-hover);
+  .pause-btn:hover:not(:disabled) {
+    background: var(--yellow-hover);
+    transform: scale(1.02);
+  }
+  .stop-btn {
+    background: var(--red);
+  }
+  .stop-btn:hover:not(:disabled) {
+    background: var(--red-hover);
     transform: scale(1.02);
   }
 
@@ -632,10 +809,11 @@ HTML_RESPONSE = """<!DOCTYPE html>
     <p>Voice Dictation</p>
   </div>
 
-  <button id="toggleBtn" class="toggle-btn stopped" onclick="toggleListening()">
-    <span id="btnIcon">▶</span>
-    <span id="btnText">LISTEN</span>
-  </button>
+  <div class="btn-row">
+    <button id="startBtn" class="ctrl-btn start-btn" onclick="startListening()">▶</button>
+    <button id="pauseBtn" class="ctrl-btn pause-btn" onclick="pauseListening()" disabled>⏸</button>
+    <button id="stopBtn" class="ctrl-btn stop-btn" onclick="stopListening()" disabled>■</button>
+  </div>
 
   <div class="status-bar">
     <div id="statusDot" class="status-dot ready"></div>
@@ -670,10 +848,14 @@ HTML_RESPONSE = """<!DOCTYPE html>
         <option value="vosk">Vosk (fast)</option>
       </select>
     </div>
+    <div>
+      <label>Microphone Gain: <span id="gainLabel">1.0x</span></label>
+      <input type="range" id="micGain" min="1" max="5" step="0.5" value="1" oninput="document.getElementById('gainLabel').textContent=this.value+'x'">
+    </div>
     <button class="save-btn" onclick="saveSettings()">Save & Restart</button>
   </div>
 
-  <div class="hint">Ctrl+Shift+H to toggle</div>
+  <div class="hint">Ctrl+Shift+H to start/stop</div>
 </div>
 
 <script>
@@ -691,10 +873,13 @@ HTML_RESPONSE = """<!DOCTYPE html>
 
     ws.onmessage = (event) => {
       const msg = JSON.parse(event.data);
+      console.log('[WS recv]', msg);
       if (msg.type === 'state') {
-        updateState(msg.listening, msg.status);
+        updateState(msg.listening, msg.paused, msg.status);
       } else if (msg.type === 'status') {
-        updateState(isListening, msg.status);
+        updateState(isListening, msg.status === 'paused', msg.status);
+      } else if (msg.type === 'state_change') {
+        handleStateChange(msg.action);
       } else if (msg.type === 'transcript') {
         addTranscriptEntry(msg.heard, msg.typed);
       }
@@ -706,32 +891,61 @@ HTML_RESPONSE = """<!DOCTYPE html>
     };
   }
 
-  function updateState(listening, status) {
+  function updateState(listening, paused, status) {
     isListening = listening;
-    const btn = document.getElementById('toggleBtn');
+    const startBtn = document.getElementById('startBtn');
+    const pauseBtn = document.getElementById('pauseBtn');
+    const stopBtn = document.getElementById('stopBtn');
     const dot = document.getElementById('statusDot');
     const text = document.getElementById('statusText');
-    const btnText = document.getElementById('btnText');
-    const btnIcon = document.getElementById('btnIcon');
 
-    if (listening) {
-      btn.className = 'toggle-btn listening';
-      btnText.textContent = 'STOP';
-      btnIcon.textContent = '■';
-      dot.className = 'status-dot listening';
-      text.textContent = 'Listening...';
-    } else {
-      btn.className = 'toggle-btn stopped';
-      btnText.textContent = 'LISTEN';
-      btnIcon.textContent = '▶';
+    if (!listening) {
+      startBtn.disabled = false;
+      pauseBtn.disabled = true;
+      stopBtn.disabled = true;
       dot.className = 'status-dot ready';
       text.textContent = 'Ready';
+    } else if (paused) {
+      startBtn.disabled = true;
+      pauseBtn.disabled = false;
+      stopBtn.disabled = false;
+      pauseBtn.textContent = '▶';
+      dot.className = 'status-dot paused';
+      text.textContent = 'Paused';
+    } else {
+      startBtn.disabled = true;
+      pauseBtn.disabled = false;
+      stopBtn.disabled = false;
+      pauseBtn.textContent = '⏸';
+      dot.className = 'status-dot listening';
+      text.textContent = 'Listening...';
     }
   }
 
-  function toggleListening() {
+  function handleStateChange(action) {
+    if (action === 'pause') {
+      updateState(true, true, 'paused');
+    } else if (action === 'resume') {
+      updateState(true, false, 'listening');
+    } else if (action === 'stop') {
+      updateState(false, false, 'ready');
+    }
+  }
+
+  function startListening() {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ action: isListening ? 'stop' : 'start' }));
+    ws.send(JSON.stringify({ action: 'start' }));
+  }
+
+  function stopListening() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ action: 'stop' }));
+  }
+
+  function pauseListening() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const msg = document.getElementById('statusText').textContent;
+    ws.send(JSON.stringify({ action: msg === 'Paused' ? 'resume' : 'pause' }));
   }
 
   function addTranscriptEntry(heard, typed) {
@@ -760,8 +974,16 @@ HTML_RESPONSE = """<!DOCTYPE html>
   }
 
   function saveSettings() {
+    const gain = parseFloat(document.getElementById('micGain').value);
     localStorage.setItem('nohands_model', document.getElementById('modelSize').value);
     localStorage.setItem('nohands_engine', document.getElementById('engine').value);
+    localStorage.setItem('nohands_mic_gain', gain);
+    // Send settings to backend
+    fetch('/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({mic_gain: gain})
+    });
     // Restart if listening
     if (isListening) {
       ws.send(JSON.stringify({ action: 'stop' }));
@@ -782,7 +1004,11 @@ HTML_RESPONSE = """<!DOCTYPE html>
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.shiftKey && e.key === 'h') {
       e.preventDefault();
-      toggleListening();
+      if (isListening) {
+        stopListening();
+      } else {
+        startListening();
+      }
     }
   });
 
@@ -790,8 +1016,13 @@ HTML_RESPONSE = """<!DOCTYPE html>
   window.addEventListener('load', () => {
     const model = localStorage.getItem('nohands_model');
     const engine = localStorage.getItem('nohands_engine');
+    const gain = localStorage.getItem('nohands_mic_gain');
     if (model) document.getElementById('modelSize').value = model;
     if (engine) document.getElementById('engine').value = engine;
+    if (gain) {
+      document.getElementById('micGain').value = gain;
+      document.getElementById('gainLabel').textContent = gain + 'x';
+    }
     connectWS();
   });
 </script>
