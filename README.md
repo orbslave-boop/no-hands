@@ -1,0 +1,2 @@
+no hands is a project i'm making to use your microphone to do talk to text and
+text into fields using arch linux. i'm working on adding commands so that you could use some hand-free functions with the microphone. i'm actually using no hands right now to type this. i have a web browser version 2 that would be able to use on any type of program that could use a browser. so there's another fork that i haven't posted yet. i believe this is just the desktop version. 
