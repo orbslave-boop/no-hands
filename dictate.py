@@ -35,7 +35,7 @@ Usage:
     .venv/bin/python dictate.py --no-streaming  # use old Vosk-endpoint mode
     .venv/bin/python dictate.py --size small.en  # better accuracy, more latency
 
-Spoken commands inside any utterance:
+Spoken commands inside any utterance (gated — fire when spoken ALONE or behind a "no hands" prefix):
     "enter" / "return" / "new line"   -> press Enter (or Shift+Enter for chat apps)
     punctuation words                 -> comma, period, question mark, exclamation point,
                                          apostrophe, hyphen/dash, colon, semicolon, slash,
@@ -43,6 +43,11 @@ Spoken commands inside any utterance:
     "delete that" / "erase that" / "oops" / "undo" / "delete"
                                       -> remove the previous word
     "select all"                      -> Ctrl+A chord
+
+Gating examples: saying just "enter" fires it; so does "no hands enter". But a stray mention like
+"we're going to enter here tomorrow" types as plain text instead of pressing Enter.
+
+Typed output keeps whisper/vosk's original capitalization (matching is case-insensitive).
 """
 
 import argparse
@@ -407,7 +412,9 @@ class StreamingEngine:
 # ---------------------------------------------------------------------------
 
 def render(text):
-    """Recognized words -> list of segments: ("type", str) or ("key", keycode)."""
+    """Recognized words -> list of segments: ("type", str) or ("key", keycode).
+
+    Command gating (2026-12-16): a command word only fires as a command when the whole utterance IS that command ("enter" alone) or it follows the wake prefix ("no hands enter"). A stray mention inside normal speech — "we're going to enter" — now types as plain text instead of pressing Enter. Original casing from whisper/vosk is preserved for typing; matching stays case-insensitive."""
     pairs = {"new line": "enter", "press enter": "enter", "question mark": "?",
              "exclamation point": "!", "full stop": ".", "delete that": "delword",
              "erase that": "delword", "double quote": "\"", "single quote": "'",
@@ -418,7 +425,22 @@ def render(text):
                "colon": ":"}
     singles.update({"semicolon": ";", "slash": "/", "delete": "delword"})
 
-    words = text.lower().split()
+    # Spoken phrases that count as standalone commands (utterance == just this).
+    standalone_phrases = set(pairs.keys()) | set(singles.keys())
+
+    raw_words = text.split()                       # original casing, kept for typing
+    words = [w.strip(".,!?;:'\"").lower() for w in raw_words]   # match copy
+
+    # Wake prefix: every 'no hands' pair disarms the following words from being typed.
+    skip = set()                                   # indices of wake words themselves (never typed)
+    armed_from = -1                                # first index allowed to fire bare commands via prefix
+    for i in range(len(words) - 1):
+        if words[i] == "no" and words[i + 1] == "hands":
+            skip.update({i, i + 1})                # accumulate across multiple occurrences in one utterance
+            armed_from = i + 2                     # latest wake governs what follows it
+
+    standalone_ok = bool(words) and " ".join(words) in standalone_phrases
+
     segments = []
     buf = ""
 
@@ -429,10 +451,9 @@ def render(text):
             buf = ""
 
     i = 0
-    while i < len(words):
-        word = words[i]
-        clean = word.strip(".,!?;:'\"")
-        nxt = words[i + 1].strip(".,!?;:'\"") if i + 1 < len(words) else None
+    while i < len(raw_words):
+        clean = words[i]
+        nxt = words[i + 1] if i + 1 < len(words) else None
         pair = f"{clean} {nxt}" if nxt else None
 
         action = None
@@ -442,11 +463,20 @@ def render(text):
         elif clean in singles:
             action, consumed = singles[clean], 1
 
+        # Gate: fire only when spoken alone or behind the wake prefix. A gated-off match becomes plain text (advance one word).
+        step = consumed if action is not None else 1
+        if action is not None and not ((armed_from > -1 and i >= armed_from) or standalone_ok):
+            action = None                          # armed_from == -1 means NO wake seen; bare mention -> text
+
+        if i in skip:                              # 'no hands' wake words are never typed
+            i += 1
+            continue
+
         if action is None:
             if buf and not buf.endswith(" "):
                 buf += " "
-            buf += word.replace(" ", "")
-            i += consumed
+            buf += raw_words[i]                    # original casing preserved for typing
+            i += step
             continue
 
         if action == "enter":

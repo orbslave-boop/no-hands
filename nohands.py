@@ -249,7 +249,9 @@ def main():
 
     hint = ('Spoken controls (never typed):\n'
             '"no hands pause" / "no hands resume" / "no hands stop"\n'
-            'Dictation commands still work: enter, comma, period, oops ...')
+            'Dictation commands fire when spoken alone or after\n'
+            '"no hands": e.g. just say "enter", or say\n'
+            '"no hands enter". Stray mentions in speech are safe.')
     tk.Label(root, text=hint, justify="left", fg="#555").pack(pady=(8, 4), padx=12)
 
     logbox = tk.Text(root, height=8, state="disabled", wrap="word")
