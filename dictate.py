@@ -475,6 +475,13 @@ def render(text):
 # execute() — send through ydotool
 # ---------------------------------------------------------------------------
 
+def _send_keys(spec, env):
+    """Send evdev key events one per ydotool call. A single batch like '28:1 28:0' can be swallowed by Wayland compositors; separate calls with a gap make each press/release land on its own."""
+    for tok in spec.split():
+        subprocess.run(["ydotool", "key", tok], check=True, env=env)
+        time.sleep(0.03)
+
+
 def execute(segments, do_type=True):
     """Send segments through ydotool; needs ydotoold running."""
     global LAST_TYPED_WORD
@@ -485,16 +492,11 @@ def execute(segments, do_type=True):
         if kind == "type":
             # Handle special enter actions for per-app behavior
             if payload == "\n":
-                enter_action = get_enter_action()
-                if enter_action == "shift_enter":
-                    # Shift+Enter for chat apps (no send)
-                    subprocess.run(["ydotool", "key", "42:1 28:1 28:0 42:0"], check=True, env=env)
-                else:
-                    # Regular Enter
-                    subprocess.run(["ydotool", "key", "28:1 28:0"], check=True, env=env)
-                time.sleep(0.05)  # delay between key events to prevent Wayland drops
+                enter_action = get_enter_action()   # shift_enter for chat apps (no send), else plain Enter
+                spec = "42:1 28:1 28:0 42:0" if enter_action == "shift_enter" else "28:1 28:0"
+                _send_keys(spec, env)               # delay between key events to prevent Wayland drops
                 continue
-            
+
             # Append a trailing space after punctuation
             if payload and payload[-1] in ".,;:!?":
                 payload = payload + " "
@@ -502,8 +504,7 @@ def execute(segments, do_type=True):
             tokens = payload.split()
             LAST_TYPED_WORD = tokens[-1] if tokens else ""
         else:
-            subprocess.run(["ydotool", "key", str(payload)], check=True, env=env)
-            time.sleep(0.05)  # delay between key events to prevent Wayland drops
+            _send_keys(str(payload), env)           # backspaces / chords, one event per call with gaps
 
 
 # ---------------------------------------------------------------------------

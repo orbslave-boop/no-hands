@@ -170,6 +170,14 @@ class NoHands:
                             except Exception as exc:
                                 self.ui_q.put(("status", f"[whisper failed: {exc}; using vosk]"))
 
+                        # Filler filter: whisper/vosk hallucinate "huh"/"um" on silence;
+                        # drop an utterance whose words are ALL fillers before typing it.
+                        FILLERS = {"huh", "uh", "um", "mm", "mhm", "hmm", "ah", "oh", "eh", "ugh", "erm"}
+                        clean_words = [w.strip(".,!?;:'\"") for w in text.lower().split()]
+                        if clean_words and all(w in FILLERS for w in clean_words):
+                            self.ui_q.put(("status", f"[filler filtered] '{text}'"))
+                            continue
+
                         recent = (recent + norm_words(text))[-8:]   # rolling window across utterances
                         action = find_control(recent)              # match controls on accurate words
                         if action == "stop":
@@ -192,12 +200,11 @@ class NoHands:
                             continue                 # paused ignores dictation
 
                         import dictate               # reuse render/execute from CLI tool
-                        segments = dictate.render(text)
-                        printable = "".join(p for kind, p in segments if kind == "type") + \
-                                    "".join("\n" if p == dictate.KEY_ENTER else "" for kind, p in segments if kind == "key")
-                        self.ui_q.put(("heard", text))
-                        self.ui_q.put(("typed", repr(printable)))
-                        try:
+                        try:                         # one bad utterance must not kill the session
+                            segments = dictate.render(text)
+                            printable = "".join(p for kind, p in segments if kind == "type")   # enter arrives as a "\n" type segment; key segments (backspace/chords) carry no display text
+                            self.ui_q.put(("heard", text))
+                            self.ui_q.put(("typed", repr(printable)))
                             dictate.execute(segments, do_type=True)
                         except subprocess.CalledProcessError as exc:
                             self.ui_q.put(("error", f"typing failed (daemon down?): {exc}"))
