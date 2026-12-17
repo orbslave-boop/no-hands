@@ -35,19 +35,28 @@ Usage:
     .venv/bin/python dictate.py --no-streaming  # use old Vosk-endpoint mode
     .venv/bin/python dictate.py --size small.en  # better accuracy, more latency
 
-Spoken commands inside any utterance (gated — fire when spoken ALONE or behind a "no hands" prefix):
-    "enter" / "return" / "new line"   -> press Enter (or Shift+Enter for chat apps)
-    punctuation words                 -> comma, period, question mark, exclamation point,
-                                         apostrophe, hyphen/dash, colon, semicolon, slash,
-                                         space, double quote, single quote
-    "delete that" / "erase that" / "oops" / "undo" / "delete"
-                                      -> remove the previous word
-    "select all"                      -> Ctrl+A chord
+Spoken commands — ALL gated behind the wake prefix ("no hands <command>"). A bare command word in normal speech always types as text:
 
-Gating examples: saying just "enter" fires it; so does "no hands enter". But a stray mention like
-"we're going to enter here tomorrow" types as plain text instead of pressing Enter.
+    Text commands:  no hands enter / return / new line     -> Enter (Shift+Enter in chat apps)
+                    no hands comma ... single quote        -> punctuation words type their character
+                    no hands delete that / oops / undo     -> remove the previous word
 
-Typed output keeps whisper/vosk's original capitalization (matching is case-insensitive).
+    Keyboard chords: any modifier + key name fires through ydotool evdev codes. Modifiers are
+                    ctrl/control, shift, alt/option, super/win/windows. Keys include letters, digits,
+                    F1-F24, tab, escape, caps lock, backspace, arrows up/down/left/right, home, end,
+                    page up/down, insert, forward delete (del), menu/context menu. Examples:
+                        no hands ctrl c          -> copy chord      no hands ctrl v   -> paste chord
+                        no hands ctrl z          -> undo            no hands ctrl a   -> select all
+                        no hands ctrl shift tab  -> previous tab    no hands alt tab  -> window switcher
+                        no hands super           -> app launcher    no hands f5       -> browser refresh / Excel calc dialog etc.
+
+    Bare keys (fire alone after "no hands"): tab, escape/esc, caps lock/capslock, backspace, arrows
+                    up/down/left/right/home/end/page up/pagedown/insert/del/menu — plus every F-key ("f3").
+
+Custom commands in ~/.config/nohands/config.json under "commands": phrase mapped to "+"-joined key names:
+    "commands": { "tab switch": "ctrl+shift+tab", "save file": "ctrl+s" }
+
+Typed output keeps whisper/vosk's original capitalization (matching is case-insensitive). Text spoken BEFORE the wake prefix still types normally.
 """
 
 import argparse
@@ -405,6 +414,94 @@ class StreamingEngine:
                 pass  # whisper failed, skip this chunk
             
             time.sleep(0.05)  # small delay to avoid busy-looping
+
+
+# ---------------------------------------------------------------------------
+# Keyboard map — spoken names -> evdev keycodes (Linux input-event-codes)
+# ---------------------------------------------------------------------------
+
+MODIFIER_KEYS = {"ctrl": 29, "control": 29, "shift": 42, "alt": 56,
+                 "super": 125, "win": 125, "windows": 125}
+
+KEY_CODES = {}
+KEY_CODES.update(dict(zip("qwertyuiop", range(16, 26))))   # KEY_Q=16 .. KEY_P=25
+KEY_CODES.update(dict(zip("asdfghjkl", range(30, 39))))    # KEY_A=30 .. KEY_L=38
+KEY_CODES.update(dict(zip("zxcvbnm", range(44, 51))))      # KEY_Z=44 .. KEY_M=50
+KEY_CODES.update({str(d): d + 1 for d in range(1, 10)})    # '1'..'9' -> KEY_1..KEY_9 (code = digit+1)
+KEY_CODES["0"] = 11                                        # KEY_0
+KEY_CODES.update({f"f{n}": 58 + n for n in range(1, 25)})  # F1..F24 -> keycode 59..82
+KEY_CODES.update({"escape": 1, "backspace": 14, "tab": 15, "enter": 28, "return": 28,
+                  "capslock": 58, "insert": 110, "forwarddelete": 111, "home": 102,
+                  "end": 107, "pageup": 104, "pagedown": 109})
+
+# Spoken-name aliases applied after number-word normalization.
+_KEY_ALIASES = {"control": "ctrl", "option": "alt", "meta": "super",
+                "cmd": "super", "command": "super", "esc": "escape"}
+
+_NUMBER_WORDS = {n: str(i) for i, n in enumerate(
+    ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight"])}
+
+# Multi-word spoken names joined into one canonical token before lookup.
+_PHRASE_JOINER = [("caps lock", "capslock"), ("page up", "pageup"), ("page down", "pagedown"),
+                  ("forward delete", "forwarddelete"), ("delete forward", "forwarddelete"),
+                  ("context menu", "menu")]
+
+
+def _normalize_tokens(tokens):
+    """Lowercase tokens -> join known multi-word names, map number words and aliases."""
+    out, i = [], 0
+    while i < len(tokens):
+        pair = f"{tokens[i]} {tokens[i + 1]}" if i + 1 < len(tokens) else None
+        canon = next((c for phrase, c in _PHRASE_JOINER if pair == phrase), None)
+        if canon is not None:
+            out.append(canon)
+            i += 2
+            continue
+        tok = _NUMBER_WORDS.get(tokens[i], tokens[i])
+        out.append(_KEY_ALIASES.get(tok, tok))
+        i += 1
+    return out
+
+
+# Keys that may fire alone (no modifier) right after the wake prefix; F-keys too. Everything else needs a modifier so stray words can't misfire as bare keys. Bare letters/digits are excluded on purpose.
+_BARE_KEY_NAMES = {"escape", "backspace", "tab", "capslock", "up", "down", "left", "right",
+                   "home", "end", "pageup", "pagedown", "insert"}
+
+
+def _bare_ok(token):
+    """True when this single token may fire as a bare key right after the wake prefix."""
+    return token in _BARE_KEY_NAMES or (token[0] == "f" and token[1:].isdigit())
+
+
+def _chord_spec(tokens):
+    """Normalized key-name tokens -> evdev press/release spec ('code:1 ... code:0'), or None.
+
+    Rules: every token must be a known modifier/key name; at least one target key required; chords need >=1 modifier unless the lone token is bare-capable."""
+    mods, key_code = [], None
+    for t in tokens:
+        if t in MODIFIER_KEYS:
+            if MODIFIER_KEYS[t] not in mods:
+                mods.append(MODIFIER_KEYS[t])
+        elif t in KEY_CODES and key_code is None:
+            key_code = KEY_CODES[t]
+        else:
+            return None                                # unknown token -> not a chord at all
+    if key_code is None:                               # modifiers only, no target key -> reject
+        return None
+    if not mods and len(tokens) > 1:                   # multi-word without modifier -> stray words, reject
+        return None
+    if not mods and not _bare_ok(tokens[0]):           # single word, no modifier -> must be bare-capable... 
+        return None                                    # ...or it's just text like 'no hands enter' (handled by tables)
+
+    seq = mods + [key_code]                            # press modifiers then key; release reversed
+    events = [f"{c}:1" for c in seq] + [f"{c}:0" for c in reversed(seq)]
+    return " ".join(events)
+
+
+def _spec_from_plus_string(s):
+    """'ctrl+shift+tab' (config custom commands) -> evdev spec string, or None."""
+    toks = _normalize_tokens([t.strip() for t in str(s).lower().split("+")])
+    return _chord_spec(toks) if toks else None
 
 
 # ---------------------------------------------------------------------------
